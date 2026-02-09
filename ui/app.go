@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -17,165 +18,284 @@ import (
 
 	"gitmusic/internal/compare"
 	"gitmusic/internal/config"
+	"gitmusic/internal/duplicate"
+	"gitmusic/internal/fileops"
 	"gitmusic/internal/scanner"
 	"gitmusic/internal/syncer"
 )
 
-// App 主应用
+// ========== App 主结构 ==========
+
 type App struct {
 	fyneApp fyne.App
 	window  fyne.Window
 	cfg     *config.Config
 
-	// 文件夹选择
-	folderEntries []*widget.Entry
-	folderBox     *fyne.Container
+	// 侧边栏
+	navList   *widget.List
+	navIndex  int
+	pageStack *fyne.Container // 用于页面切换
 
-	// 操作按钮
-	scanBtn  *widget.Button
-	syncBtn  *widget.Button
-	addBtn   *widget.Button
-	cancelBtn *widget.Button
+	// 三个页面容器
+	syncPage      fyne.CanvasObject
+	extractPage   fyne.CanvasObject
+	duplicatePage fyne.CanvasObject
 
-	// 差异列表
-	diffData    [][]compare.CopyTask
-	diffListBox *fyne.Container
-
-	// 进度
+	// 公共底部
 	progressBar   *widget.ProgressBar
 	progressLabel *widget.Label
+	logEntry      *widget.Entry
 
-	// 日志
-	logEntry *widget.Entry
+	// ===== 同步页面状态 =====
+	syncFolderEntries []*widget.Entry
+	syncFolderBox     *fyne.Container
+	syncScanBtn       *widget.Button
+	syncStartBtn      *widget.Button
+	syncCancelBtn     *widget.Button
+	syncDiffBox       *fyne.Container
+	syncDiffResult    *compare.DiffResult
 
-	// 状态
-	mu        sync.Mutex
-	scanning  bool
-	syncing   bool
-	cancelFn  context.CancelFunc
-	diffResult *compare.DiffResult
+	// ===== 取出页面状态 =====
+	extFolderEntry *widget.Entry
+	extScanBtn     *widget.Button
+	extStartBtn    *widget.Button
+	extPreviewBox  *fyne.Container
+	extFiles       []*scanner.FileInfo // 需要移动的文件列表
+	extRootDir     string              // 目标根目录
+
+	// ===== 查重页面状态 =====
+	dupFolderEntry *widget.Entry
+	dupModeSelect  *widget.RadioGroup
+	dupScanBtn     *widget.Button
+	dupResultBox   *fyne.Container
+	dupResult      *duplicate.DuplicateResult
+
+	// 全局状态
+	mu       sync.Mutex
+	busy     bool
+	cancelFn context.CancelFunc
 }
 
-// NewApp 创建主应用
 func NewApp() *App {
-	a := &App{
-		cfg: config.Load(),
-	}
-	return a
+	return &App{cfg: config.Load()}
 }
 
-// Run 启动应用
 func (a *App) Run() {
 	a.fyneApp = app.New()
-	a.window = a.fyneApp.NewWindow("GitMusic - 音乐文件同步工具")
-	a.window.SetOnClosed(func() {
-		a.saveConfig()
-	})
-
+	a.window = a.fyneApp.NewWindow("GitMusic - 音乐文件管理工具")
+	a.window.SetOnClosed(func() { a.saveConfig() })
 	a.buildUI()
-
 	a.window.Resize(fyne.NewSize(a.cfg.WindowWidth, a.cfg.WindowHeight))
 	a.window.CenterOnScreen()
 	a.window.ShowAndRun()
 }
 
+// ========== 主布局 ==========
+
 func (a *App) buildUI() {
-	// ===== 顶部：文件夹选择区 =====
-	a.folderBox = container.NewVBox()
-	a.folderEntries = nil
+	// 构建三个页面
+	a.syncPage = a.buildSyncPage()
+	a.extractPage = a.buildExtractPage()
+	a.duplicatePage = a.buildDuplicatePage()
 
-	for _, path := range a.cfg.FolderPaths {
-		a.addFolderRow(path)
+	// 页面栈（默认显示同步页面）
+	a.pageStack = container.NewStack(a.syncPage)
+
+	// 侧边栏导航
+	navItems := []string{"同步", "取出", "查重"}
+	a.navList = widget.NewList(
+		func() int { return len(navItems) },
+		func() fyne.CanvasObject {
+			return widget.NewLabel("模板")
+		},
+		func(id widget.ListItemID, obj fyne.CanvasObject) {
+			obj.(*widget.Label).SetText(navItems[id])
+		},
+	)
+	a.navList.OnSelected = func(id widget.ListItemID) {
+		a.switchPage(id)
 	}
-	if len(a.folderEntries) < 2 {
-		for len(a.folderEntries) < 2 {
-			a.addFolderRow("")
-		}
-	}
+	a.navList.Select(0)
 
-	a.addBtn = widget.NewButtonWithIcon("添加文件夹", theme.ContentAddIcon(), func() {
-		a.addFolderRow("")
-	})
+	navContainer := container.NewStack(a.navList)
+	navContainer.Resize(fyne.NewSize(100, 0))
 
-	folderSection := container.NewVBox(
-		widget.NewLabelWithStyle("同步文件夹", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-		a.folderBox,
-		a.addBtn,
-		widget.NewSeparator(),
-	)
-
-	// ===== 中部：操作按钮 =====
-	a.scanBtn = widget.NewButtonWithIcon("扫描对比", theme.SearchIcon(), a.onScan)
-	a.scanBtn.Importance = widget.HighImportance
-
-	a.syncBtn = widget.NewButtonWithIcon("开始同步", theme.MailSendIcon(), a.onSync)
-	a.syncBtn.Importance = widget.SuccessImportance
-	a.syncBtn.Disable()
-
-	a.cancelBtn = widget.NewButtonWithIcon("取消", theme.CancelIcon(), a.onCancel)
-	a.cancelBtn.Disable()
-
-	btnRow := container.NewHBox(
-		a.scanBtn,
-		a.syncBtn,
-		layout.NewSpacer(),
-		a.cancelBtn,
-	)
-
-	// ===== 中部：差异预览区 =====
-	a.diffListBox = container.NewVBox(
-		widget.NewLabel("点击 \"扫描对比\" 查看文件差异..."),
-	)
-	diffScroll := container.NewScroll(a.diffListBox)
-	diffScroll.SetMinSize(fyne.NewSize(0, 250))
-
-	// ===== 底部：进度条 =====
+	// 底部公共区域
 	a.progressBar = widget.NewProgressBar()
 	a.progressLabel = widget.NewLabel("就绪")
-
-	progressSection := container.NewVBox(
-		a.progressLabel,
-		a.progressBar,
-	)
-
-	// ===== 底部：日志区 =====
 	a.logEntry = widget.NewMultiLineEntry()
 	a.logEntry.Wrapping = fyne.TextWrapWord
-	a.logEntry.Disable() // 只读
-	a.logEntry.SetMinRowsVisible(6)
+	a.logEntry.Disable()
+	a.logEntry.SetMinRowsVisible(5)
 
-	logSection := container.NewVBox(
+	bottomSection := container.NewVBox(
+		widget.NewSeparator(),
+		a.progressLabel,
+		a.progressBar,
 		widget.NewLabelWithStyle("日志", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		a.logEntry,
 	)
 
-	// ===== 组装 =====
-	content := container.NewVBox(
-		folderSection,
+	// 右侧 = 页面 + 底部
+	rightSide := container.NewBorder(nil, bottomSection, nil, nil, a.pageStack)
+
+	// 左右分割
+	split := container.NewHSplit(navContainer, rightSide)
+	split.Offset = 0.08 // 侧边栏占约 8%
+
+	a.window.SetContent(split)
+}
+
+func (a *App) switchPage(id int) {
+	a.navIndex = id
+	a.pageStack.RemoveAll()
+	switch id {
+	case 0:
+		a.pageStack.Add(a.syncPage)
+	case 1:
+		a.pageStack.Add(a.extractPage)
+	case 2:
+		a.pageStack.Add(a.duplicatePage)
+	}
+	a.pageStack.Refresh()
+}
+
+// ========== 公共工具方法 ==========
+
+func (a *App) log(format string, args ...interface{}) {
+	msg := fmt.Sprintf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
+	a.logEntry.Enable()
+	a.logEntry.SetText(a.logEntry.Text + msg)
+	a.logEntry.Disable()
+	a.logEntry.CursorRow = len(strings.Split(a.logEntry.Text, "\n"))
+}
+
+func (a *App) setBusy(busy bool) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if busy && a.busy {
+		return false // 已有操作在进行
+	}
+	a.busy = busy
+	return true
+}
+
+func (a *App) saveConfig() {
+	a.cfg.FolderPaths = a.getSyncFolderPaths()
+	size := a.window.Canvas().Size()
+	if size.Width > 0 {
+		a.cfg.WindowWidth = size.Width
+	}
+	if size.Height > 0 {
+		a.cfg.WindowHeight = size.Height
+	}
+	config.Save(a.cfg)
+}
+
+// makeFileActionRow 创建一个带文件操作按钮的行（通用：所有页面都用）
+func (a *App) makeFileActionRow(absPath string, displayText string, onChanged func()) fyne.CanvasObject {
+	label := widget.NewLabel(displayText)
+	label.Wrapping = fyne.TextWrapOff
+
+	delBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+		dialog.ShowConfirm("确认删除",
+			fmt.Sprintf("确定要删除文件吗？\n%s\n\n此操作不可恢复！", filepath.Base(absPath)),
+			func(ok bool) {
+				if !ok {
+					return
+				}
+				if err := fileops.DeleteFile(absPath); err != nil {
+					a.log("删除失败: %v", err)
+					dialog.ShowError(err, a.window)
+				} else {
+					a.log("已删除: %s", absPath)
+					if onChanged != nil {
+						onChanged()
+					}
+				}
+			}, a.window)
+	})
+
+	renameBtn := widget.NewButtonWithIcon("", theme.DocumentCreateIcon(), func() {
+		nameEntry := widget.NewEntry()
+		nameEntry.SetText(filepath.Base(absPath))
+		dialog.ShowForm("重命名文件", "确定", "取消",
+			[]*widget.FormItem{{Text: "新文件名", Widget: nameEntry}},
+			func(ok bool) {
+				if !ok {
+					return
+				}
+				newName := strings.TrimSpace(nameEntry.Text)
+				if newName == "" || newName == filepath.Base(absPath) {
+					return
+				}
+				newPath, err := fileops.RenameFile(absPath, newName)
+				if err != nil {
+					a.log("重命名失败: %v", err)
+					dialog.ShowError(err, a.window)
+				} else {
+					a.log("已重命名: %s -> %s", filepath.Base(absPath), filepath.Base(newPath))
+					if onChanged != nil {
+						onChanged()
+					}
+				}
+			}, a.window)
+	})
+
+	btns := container.NewHBox(renameBtn, delBtn)
+	return container.NewBorder(nil, nil, nil, btns, label)
+}
+
+// ================================================================
+//  同步页面
+// ================================================================
+
+func (a *App) buildSyncPage() fyne.CanvasObject {
+	// 文件夹选择
+	a.syncFolderBox = container.NewVBox()
+	a.syncFolderEntries = nil
+	for _, p := range a.cfg.FolderPaths {
+		a.addSyncFolderRow(p)
+	}
+	for len(a.syncFolderEntries) < 2 {
+		a.addSyncFolderRow("")
+	}
+
+	addBtn := widget.NewButtonWithIcon("添加文件夹", theme.ContentAddIcon(), func() {
+		a.addSyncFolderRow("")
+	})
+
+	// 操作按钮
+	a.syncScanBtn = widget.NewButtonWithIcon("扫描对比", theme.SearchIcon(), a.onSyncScan)
+	a.syncScanBtn.Importance = widget.HighImportance
+	a.syncStartBtn = widget.NewButtonWithIcon("开始同步", theme.MailSendIcon(), a.onSyncStart)
+	a.syncStartBtn.Importance = widget.SuccessImportance
+	a.syncStartBtn.Disable()
+	a.syncCancelBtn = widget.NewButtonWithIcon("取消", theme.CancelIcon(), a.onSyncCancel)
+	a.syncCancelBtn.Disable()
+
+	btnRow := container.NewHBox(a.syncScanBtn, a.syncStartBtn, layout.NewSpacer(), a.syncCancelBtn)
+
+	// 差异列表
+	a.syncDiffBox = container.NewVBox(widget.NewLabel("点击 \"扫描对比\" 查看文件差异..."))
+	diffScroll := container.NewScroll(a.syncDiffBox)
+	diffScroll.SetMinSize(fyne.NewSize(0, 200))
+
+	top := container.NewVBox(
+		widget.NewLabelWithStyle("同步文件夹", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		a.syncFolderBox,
+		addBtn,
+		widget.NewSeparator(),
 		btnRow,
 		widget.NewSeparator(),
 		widget.NewLabelWithStyle("差异预览", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 	)
 
-	// 使用 Border 布局：顶部固定，底部固定，中间差异列表自适应
-	mainLayout := container.NewBorder(
-		content,           // top
-		container.NewVBox( // bottom
-			widget.NewSeparator(),
-			progressSection,
-			logSection,
-		),
-		nil, // left
-		nil, // right
-		diffScroll, // center
-	)
-
-	a.window.SetContent(mainLayout)
+	return container.NewBorder(top, nil, nil, nil, diffScroll)
 }
 
-// addFolderRow 添加一行文件夹选择
-func (a *App) addFolderRow(initialPath string) {
-	idx := len(a.folderEntries)
+func (a *App) addSyncFolderRow(initialPath string) {
+	idx := len(a.syncFolderEntries)
 	entry := widget.NewEntry()
 	entry.SetPlaceHolder(fmt.Sprintf("文件夹 %d 路径...", idx+1))
 	entry.SetText(initialPath)
@@ -193,81 +313,52 @@ func (a *App) addFolderRow(initialPath string) {
 		}, a.window)
 	})
 
-	removeBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), nil)
-
 	capturedIdx := idx
-	removeBtn.OnTapped = func() {
-		if len(a.folderEntries) <= 2 {
+	removeBtn := widget.NewButtonWithIcon("", theme.DeleteIcon(), func() {
+		if len(a.syncFolderEntries) <= 2 {
 			dialog.ShowInformation("提示", "至少需要保留两个文件夹", a.window)
 			return
 		}
-		a.removeFolderRow(capturedIdx)
-	}
+		a.removeSyncFolderRow(capturedIdx)
+	})
 
-	row := container.NewBorder(nil, nil, nil,
-		container.NewHBox(browseBtn, removeBtn),
-		entry,
-	)
-
-	a.folderEntries = append(a.folderEntries, entry)
-	a.folderBox.Add(row)
+	row := container.NewBorder(nil, nil, nil, container.NewHBox(browseBtn, removeBtn), entry)
+	a.syncFolderEntries = append(a.syncFolderEntries, entry)
+	a.syncFolderBox.Add(row)
 }
 
-// removeFolderRow 移除指定的文件夹行
-func (a *App) removeFolderRow(idx int) {
-	if idx < 0 || idx >= len(a.folderEntries) {
+func (a *App) removeSyncFolderRow(idx int) {
+	if idx < 0 || idx >= len(a.syncFolderEntries) {
 		return
 	}
-
-	// 重建整个文件夹选择区
-	paths := a.getFolderPaths()
+	paths := a.getSyncFolderPaths()
 	paths = append(paths[:idx], paths[idx+1:]...)
-
-	a.folderEntries = nil
-	a.folderBox.RemoveAll()
-
+	a.syncFolderEntries = nil
+	a.syncFolderBox.RemoveAll()
 	for _, p := range paths {
-		a.addFolderRow(p)
+		a.addSyncFolderRow(p)
 	}
 }
 
-// getFolderPaths 获取所有文件夹路径
-func (a *App) getFolderPaths() []string {
-	paths := make([]string, len(a.folderEntries))
-	for i, e := range a.folderEntries {
+func (a *App) getSyncFolderPaths() []string {
+	paths := make([]string, len(a.syncFolderEntries))
+	for i, e := range a.syncFolderEntries {
 		paths[i] = strings.TrimSpace(e.Text)
 	}
 	return paths
 }
 
-// log 输出日志
-func (a *App) log(format string, args ...interface{}) {
-	msg := fmt.Sprintf("[%s] %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, args...))
-	a.logEntry.Enable()
-	a.logEntry.SetText(a.logEntry.Text + msg)
-	a.logEntry.Disable()
-	// 滚动到底部
-	a.logEntry.CursorRow = len(strings.Split(a.logEntry.Text, "\n"))
-}
-
-// onScan 扫描对比
-func (a *App) onScan() {
-	a.mu.Lock()
-	if a.scanning || a.syncing {
-		a.mu.Unlock()
+func (a *App) onSyncScan() {
+	if !a.setBusy(true) {
 		return
 	}
-	a.scanning = true
-	a.mu.Unlock()
 
-	a.scanBtn.Disable()
-	a.syncBtn.Disable()
+	a.syncScanBtn.Disable()
+	a.syncStartBtn.Disable()
 	a.progressBar.SetValue(0)
 	a.progressLabel.SetText("正在扫描...")
 
-	paths := a.getFolderPaths()
-
-	// 验证路径
+	paths := a.getSyncFolderPaths()
 	var validPaths []string
 	for _, p := range paths {
 		if p != "" {
@@ -276,10 +367,8 @@ func (a *App) onScan() {
 	}
 	if len(validPaths) < 2 {
 		dialog.ShowInformation("提示", "请至少选择两个有效的文件夹路径", a.window)
-		a.scanBtn.Enable()
-		a.mu.Lock()
-		a.scanning = false
-		a.mu.Unlock()
+		a.syncScanBtn.Enable()
+		a.setBusy(false)
 		return
 	}
 
@@ -287,15 +376,12 @@ func (a *App) onScan() {
 
 	go func() {
 		defer func() {
-			a.mu.Lock()
-			a.scanning = false
-			a.mu.Unlock()
-			a.scanBtn.Enable()
+			a.setBusy(false)
+			a.syncScanBtn.Enable()
 		}()
 
 		extensions := a.cfg.GetExtensionsMap()
 		var results []*scanner.ScanResult
-		var scanErrors []string
 
 		for i, p := range validPaths {
 			a.progressLabel.SetText(fmt.Sprintf("正在扫描文件夹 %d/%d: %s", i+1, len(validPaths), p))
@@ -303,19 +389,11 @@ func (a *App) onScan() {
 
 			result, err := scanner.ScanDir(p, extensions)
 			if err != nil {
-				scanErrors = append(scanErrors, fmt.Sprintf("文件夹 %s: %v", p, err))
 				a.log("扫描失败: %s - %v", p, err)
 				continue
 			}
 			a.log("扫描完成: %s - 找到 %d 个音频文件", p, len(result.Files))
-			for _, e := range result.Errors {
-				a.log("  警告: %s", e)
-			}
 			results = append(results, result)
-		}
-
-		if len(scanErrors) > 0 {
-			a.log("扫描出错: %s", strings.Join(scanErrors, "; "))
 		}
 
 		if len(results) < 2 {
@@ -324,96 +402,69 @@ func (a *App) onScan() {
 			return
 		}
 
-		// 对比差异
 		a.progressLabel.SetText("正在对比差异...")
-		a.progressBar.SetValue(0.9)
 		diff := compare.CompareFolders(results)
-
 		a.mu.Lock()
-		a.diffResult = diff
+		a.syncDiffResult = diff
 		a.mu.Unlock()
 
 		// 更新差异预览
-		a.updateDiffView(results, diff)
+		a.syncDiffBox.RemoveAll()
+		if diff.TotalCopyCount == 0 {
+			a.syncDiffBox.Add(widget.NewLabelWithStyle("所有文件夹已完全同步，无差异！", fyne.TextAlignCenter, fyne.TextStyle{Bold: true}))
+		} else {
+			for i, tasks := range diff.MissingFiles {
+				if len(tasks) == 0 {
+					continue
+				}
+				a.syncDiffBox.Add(widget.NewLabelWithStyle(
+					fmt.Sprintf("▶ %s 缺少 %d 个文件：", results[i].RootDir, len(tasks)),
+					fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+
+				showCount := len(tasks)
+				if showCount > 200 {
+					showCount = 200
+				}
+				for j := 0; j < showCount; j++ {
+					task := tasks[j]
+					text := fmt.Sprintf("  %s  (%s)", task.RelPath, scanner.FormatSize(task.SourceFile.Size))
+					a.syncDiffBox.Add(a.makeFileActionRow(task.SourceFile.AbsPath, text, nil))
+				}
+				if len(tasks) > 200 {
+					a.syncDiffBox.Add(widget.NewLabel(fmt.Sprintf("  ... 还有 %d 个文件未显示", len(tasks)-200)))
+				}
+				a.syncDiffBox.Add(widget.NewSeparator())
+			}
+		}
 
 		a.progressBar.SetValue(1)
 		if diff.TotalCopyCount == 0 {
 			a.progressLabel.SetText("扫描完成：所有文件夹已同步，无需操作")
-			a.log("所有文件夹已同步，无需复制任何文件")
 		} else {
 			a.progressLabel.SetText(fmt.Sprintf("扫描完成：需要复制 %d 个文件 (%s)",
 				diff.TotalCopyCount, scanner.FormatSize(diff.TotalCopySize)))
-			a.syncBtn.Enable()
-			a.log("对比完成：需要复制 %d 个文件，总计 %s",
-				diff.TotalCopyCount, scanner.FormatSize(diff.TotalCopySize))
+			a.syncStartBtn.Enable()
 		}
 	}()
 }
 
-// updateDiffView 更新差异预览区
-func (a *App) updateDiffView(results []*scanner.ScanResult, diff *compare.DiffResult) {
-	a.diffListBox.RemoveAll()
-
-	if diff.TotalCopyCount == 0 {
-		a.diffListBox.Add(widget.NewLabelWithStyle(
-			"所有文件夹已完全同步，无差异！",
-			fyne.TextAlignCenter,
-			fyne.TextStyle{Bold: true},
-		))
-		return
-	}
-
-	for i, tasks := range diff.MissingFiles {
-		if len(tasks) == 0 {
-			continue
-		}
-
-		// 文件夹标题
-		header := widget.NewLabelWithStyle(
-			fmt.Sprintf("▶ %s 缺少 %d 个文件：", results[i].RootDir, len(tasks)),
-			fyne.TextAlignLeading,
-			fyne.TextStyle{Bold: true},
-		)
-		a.diffListBox.Add(header)
-
-		// 文件列表（最多显示 200 条，避免 GUI 卡顿）
-		showCount := len(tasks)
-		if showCount > 200 {
-			showCount = 200
-		}
-		for j := 0; j < showCount; j++ {
-			task := tasks[j]
-			label := widget.NewLabel(fmt.Sprintf("  %s  (%s)",
-				task.RelPath, scanner.FormatSize(task.SourceFile.Size)))
-			a.diffListBox.Add(label)
-		}
-		if len(tasks) > 200 {
-			a.diffListBox.Add(widget.NewLabel(fmt.Sprintf("  ... 还有 %d 个文件未显示", len(tasks)-200)))
-		}
-		a.diffListBox.Add(widget.NewSeparator())
-	}
-}
-
-// onSync 执行同步
-func (a *App) onSync() {
+func (a *App) onSyncStart() {
 	a.mu.Lock()
-	if a.syncing || a.diffResult == nil {
-		a.mu.Unlock()
+	diff := a.syncDiffResult
+	a.mu.Unlock()
+	if diff == nil {
 		return
 	}
-	a.syncing = true
-	diff := a.diffResult
-	a.mu.Unlock()
+	if !a.setBusy(true) {
+		return
+	}
 
-	// 确认对话框
 	dialog.ShowConfirm("确认同步",
 		fmt.Sprintf("即将复制 %d 个文件 (%s)，是否继续？",
 			diff.TotalCopyCount, scanner.FormatSize(diff.TotalCopySize)),
-		func(confirmed bool) {
-			if !confirmed {
-				a.mu.Lock()
-				a.syncing = false
-				a.mu.Unlock()
+		func(ok bool) {
+			if !ok {
+				a.setBusy(false)
 				return
 			}
 			a.doSync(diff)
@@ -426,11 +477,10 @@ func (a *App) doSync(diff *compare.DiffResult) {
 	a.cancelFn = cancel
 	a.mu.Unlock()
 
-	a.scanBtn.Disable()
-	a.syncBtn.Disable()
-	a.cancelBtn.Enable()
+	a.syncScanBtn.Disable()
+	a.syncStartBtn.Disable()
+	a.syncCancelBtn.Enable()
 	a.progressBar.SetValue(0)
-
 	a.log("开始同步...")
 	syncStart := time.Now()
 
@@ -438,34 +488,28 @@ func (a *App) doSync(diff *compare.DiffResult) {
 		defer func() {
 			cancel()
 			a.mu.Lock()
-			a.syncing = false
 			a.cancelFn = nil
 			a.mu.Unlock()
-			a.scanBtn.Enable()
-			a.cancelBtn.Disable()
+			a.setBusy(false)
+			a.syncScanBtn.Enable()
+			a.syncCancelBtn.Disable()
 		}()
 
 		s := syncer.New(func(p syncer.Progress) {
 			if p.TotalBytes > 0 {
 				a.progressBar.SetValue(float64(p.BytesCopied) / float64(p.TotalBytes))
 			}
-
-			// 构建进度文本：[文件进度] 速度 | 剩余时间 | 当前文件名
-			speedStr := ""
-			etaStr := ""
+			speedStr, etaStr := "", ""
 			if p.Speed > 0 {
 				speedStr = syncer.FormatSpeed(p.Speed)
 				etaStr = syncer.FormatDuration(p.ETA)
 			}
-
 			if speedStr != "" {
 				a.progressLabel.SetText(fmt.Sprintf("[%d/%d]  %s  |  剩余 %s  |  %s",
 					p.CurrentNum, p.TotalFiles, speedStr, etaStr, p.CurrentFile))
 			} else {
-				a.progressLabel.SetText(fmt.Sprintf("[%d/%d]  %s",
-					p.CurrentNum, p.TotalFiles, p.CurrentFile))
+				a.progressLabel.SetText(fmt.Sprintf("[%d/%d]  %s", p.CurrentNum, p.TotalFiles, p.CurrentFile))
 			}
-
 			if p.Error != nil {
 				a.log("复制失败: %s - %v", p.CurrentFile, p.Error)
 			}
@@ -489,8 +533,7 @@ func (a *App) doSync(diff *compare.DiffResult) {
 	}()
 }
 
-// onCancel 取消同步
-func (a *App) onCancel() {
+func (a *App) onSyncCancel() {
 	a.mu.Lock()
 	if a.cancelFn != nil {
 		a.cancelFn()
@@ -499,17 +542,369 @@ func (a *App) onCancel() {
 	a.mu.Unlock()
 }
 
-// saveConfig 保存配置
-func (a *App) saveConfig() {
-	a.cfg.FolderPaths = a.getFolderPaths()
-	size := a.window.Canvas().Size()
-	if size.Width > 0 {
-		a.cfg.WindowWidth = size.Width
+// ================================================================
+//  取出页面：将子文件夹内的音乐文件全部移动到根目录
+// ================================================================
+
+func (a *App) buildExtractPage() fyne.CanvasObject {
+	a.extFolderEntry = widget.NewEntry()
+	a.extFolderEntry.SetPlaceHolder("选择主文件夹...")
+
+	browseBtn := widget.NewButtonWithIcon("浏览", theme.FolderOpenIcon(), func() {
+		dialog.ShowFolderOpen(func(dir fyne.ListableURI, err error) {
+			if err != nil {
+				dialog.ShowError(err, a.window)
+				return
+			}
+			if dir == nil {
+				return
+			}
+			a.extFolderEntry.SetText(dir.Path())
+		}, a.window)
+	})
+
+	folderRow := container.NewBorder(nil, nil, nil, browseBtn, a.extFolderEntry)
+
+	a.extScanBtn = widget.NewButtonWithIcon("扫描预览", theme.SearchIcon(), a.onExtScan)
+	a.extScanBtn.Importance = widget.HighImportance
+	a.extStartBtn = widget.NewButtonWithIcon("开始取出", theme.MailSendIcon(), a.onExtStart)
+	a.extStartBtn.Importance = widget.SuccessImportance
+	a.extStartBtn.Disable()
+
+	btnRow := container.NewHBox(a.extScanBtn, a.extStartBtn)
+
+	a.extPreviewBox = container.NewVBox(
+		widget.NewLabel("选择文件夹后点击 \"扫描预览\"，查看子文件夹中的音乐文件..."),
+	)
+	previewScroll := container.NewScroll(a.extPreviewBox)
+	previewScroll.SetMinSize(fyne.NewSize(0, 200))
+
+	top := container.NewVBox(
+		widget.NewLabelWithStyle("取出文件", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabel("将主文件夹内所有子文件夹中的音乐文件移动到主文件夹根目录。"),
+		folderRow,
+		widget.NewSeparator(),
+		btnRow,
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("取出预览", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	)
+
+	return container.NewBorder(top, nil, nil, nil, previewScroll)
+}
+
+func (a *App) onExtScan() {
+	folder := strings.TrimSpace(a.extFolderEntry.Text)
+	if folder == "" {
+		dialog.ShowInformation("提示", "请先选择一个文件夹", a.window)
+		return
 	}
-	if size.Height > 0 {
-		a.cfg.WindowHeight = size.Height
+	if !a.setBusy(true) {
+		return
 	}
-	if err := config.Save(a.cfg); err != nil {
-		fmt.Printf("保存配置失败: %v\n", err)
+
+	a.extScanBtn.Disable()
+	a.extStartBtn.Disable()
+	a.progressBar.SetValue(0)
+	a.progressLabel.SetText("正在扫描...")
+	a.log("取出扫描: %s", folder)
+
+	go func() {
+		defer func() {
+			a.setBusy(false)
+			a.extScanBtn.Enable()
+		}()
+
+		scanResult, err := scanner.ScanDir(folder, a.cfg.GetExtensionsMap())
+		if err != nil {
+			a.progressLabel.SetText("扫描失败")
+			a.log("扫描失败: %v", err)
+			dialog.ShowError(err, a.window)
+			return
+		}
+
+		// 筛选出不在根目录的文件（即在子文件夹中的文件）
+		var needMove []*scanner.FileInfo
+		for _, fi := range scanResult.Files {
+			// 如果 OrigPath 包含 /，说明在子文件夹中
+			if strings.Contains(fi.OrigPath, "/") {
+				needMove = append(needMove, fi)
+			}
+		}
+
+		a.mu.Lock()
+		a.extFiles = needMove
+		a.extRootDir = scanResult.RootDir
+		a.mu.Unlock()
+
+		// 更新预览
+		a.extPreviewBox.RemoveAll()
+
+		if len(needMove) == 0 {
+			a.extPreviewBox.Add(widget.NewLabelWithStyle(
+				"所有音乐文件都已在根目录中，无需取出！",
+				fyne.TextAlignCenter, fyne.TextStyle{Bold: true}))
+			a.progressLabel.SetText("扫描完成：无需取出")
+		} else {
+			totalInRoot := len(scanResult.Files) - len(needMove)
+			summary := fmt.Sprintf("共 %d 个音频文件，其中 %d 个已在根目录，%d 个在子文件夹中需要取出",
+				len(scanResult.Files), totalInRoot, len(needMove))
+			a.extPreviewBox.Add(widget.NewLabel(summary))
+			a.extPreviewBox.Add(widget.NewSeparator())
+
+			showCount := len(needMove)
+			if showCount > 300 {
+				showCount = 300
+			}
+			for i := 0; i < showCount; i++ {
+				fi := needMove[i]
+				fileName := filepath.Base(fi.AbsPath)
+				text := fmt.Sprintf("  %s  →  %s  (%s)", fi.OrigPath, fileName, scanner.FormatSize(fi.Size))
+				a.extPreviewBox.Add(a.makeFileActionRow(fi.AbsPath, text, nil))
+			}
+			if len(needMove) > 300 {
+				a.extPreviewBox.Add(widget.NewLabel(fmt.Sprintf("  ... 还有 %d 个文件未显示", len(needMove)-300)))
+			}
+
+			a.progressLabel.SetText(fmt.Sprintf("扫描完成：%d 个文件需要取出", len(needMove)))
+			a.extStartBtn.Enable()
+		}
+
+		a.progressBar.SetValue(1)
+		a.log("取出扫描完成：%d 个文件在子文件夹中", len(needMove))
+	}()
+}
+
+func (a *App) onExtStart() {
+	a.mu.Lock()
+	files := a.extFiles
+	rootDir := a.extRootDir
+	a.mu.Unlock()
+	if len(files) == 0 {
+		return
+	}
+	if !a.setBusy(true) {
+		return
+	}
+
+	dialog.ShowConfirm("确认取出",
+		fmt.Sprintf("即将把 %d 个文件从子文件夹移动到根目录。\n同名文件会自动加序号，移动后会清理空文件夹。\n是否继续？", len(files)),
+		func(ok bool) {
+			if !ok {
+				a.setBusy(false)
+				return
+			}
+			a.doExtract(files, rootDir)
+		}, a.window)
+}
+
+func (a *App) doExtract(files []*scanner.FileInfo, rootDir string) {
+	a.extScanBtn.Disable()
+	a.extStartBtn.Disable()
+	a.progressBar.SetValue(0)
+	a.log("开始取出 %d 个文件...", len(files))
+	start := time.Now()
+
+	go func() {
+		defer func() {
+			a.setBusy(false)
+			a.extScanBtn.Enable()
+		}()
+
+		total := len(files)
+		moved := 0
+		var errors []string
+
+		for i, fi := range files {
+			a.progressBar.SetValue(float64(i+1) / float64(total))
+			fileName := filepath.Base(fi.AbsPath)
+			a.progressLabel.SetText(fmt.Sprintf("[%d/%d] %s", i+1, total, fileName))
+
+			dstPath := filepath.Join(rootDir, fileName)
+			dstPath = fileops.UniqueDestPath(dstPath)
+
+			if err := fileops.MoveFile(fi.AbsPath, dstPath); err != nil {
+				errors = append(errors, fmt.Sprintf("%s: %v", fileName, err))
+				a.log("移动失败: %s - %v", fileName, err)
+			} else {
+				moved++
+			}
+		}
+
+		// 清理空文件夹
+		cleaned, _ := fileops.CleanEmptyDirs(rootDir)
+		if cleaned > 0 {
+			a.log("清理了 %d 个空文件夹", cleaned)
+		}
+
+		elapsed := time.Since(start)
+		if len(errors) > 0 {
+			a.progressLabel.SetText(fmt.Sprintf("取出完成，但有 %d 个错误", len(errors)))
+			a.log("取出完成：成功 %d，失败 %d，耗时 %s", moved, len(errors), syncer.FormatDuration(elapsed))
+		} else {
+			a.progressBar.SetValue(1)
+			a.progressLabel.SetText(fmt.Sprintf("取出完成！移动 %d 个文件，耗时 %s", moved, syncer.FormatDuration(elapsed)))
+			a.log("取出完成！移动 %d 个文件，清理 %d 个空文件夹，耗时 %s", moved, cleaned, syncer.FormatDuration(elapsed))
+			dialog.ShowInformation("完成",
+				fmt.Sprintf("取出完成！\n移动了 %d 个文件到根目录\n清理了 %d 个空文件夹\n耗时 %s",
+					moved, cleaned, syncer.FormatDuration(elapsed)), a.window)
+		}
+	}()
+}
+
+// ================================================================
+//  查重页面
+// ================================================================
+
+func (a *App) buildDuplicatePage() fyne.CanvasObject {
+	a.dupFolderEntry = widget.NewEntry()
+	a.dupFolderEntry.SetPlaceHolder("选择要查重的音乐文件夹...")
+
+	browseBtn := widget.NewButtonWithIcon("浏览", theme.FolderOpenIcon(), func() {
+		dialog.ShowFolderOpen(func(dir fyne.ListableURI, err error) {
+			if err != nil {
+				dialog.ShowError(err, a.window)
+				return
+			}
+			if dir == nil {
+				return
+			}
+			a.dupFolderEntry.SetText(dir.Path())
+		}, a.window)
+	})
+
+	folderRow := container.NewBorder(nil, nil, nil, browseBtn, a.dupFolderEntry)
+
+	a.dupModeSelect = widget.NewRadioGroup(
+		[]string{"精确模式（文件名完全一致）", "智能模式（去序号/括号/歌手名，比较核心歌名）"},
+		nil)
+	a.dupModeSelect.SetSelected("精确模式（文件名完全一致）")
+
+	a.dupScanBtn = widget.NewButtonWithIcon("查找重复", theme.SearchIcon(), a.onDupScan)
+	a.dupScanBtn.Importance = widget.HighImportance
+
+	a.dupResultBox = container.NewVBox(
+		widget.NewLabel("选择文件夹和模式后点击 \"查找重复\"..."),
+	)
+	resultScroll := container.NewScroll(a.dupResultBox)
+	resultScroll.SetMinSize(fyne.NewSize(0, 200))
+
+	top := container.NewVBox(
+		widget.NewLabelWithStyle("查找重复文件", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabel("扫描文件夹中的音频文件，按文件名查找重复。"),
+		folderRow,
+		widget.NewSeparator(),
+		widget.NewLabel("查重模式："),
+		a.dupModeSelect,
+		widget.NewSeparator(),
+		a.dupScanBtn,
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("查重结果", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	)
+
+	return container.NewBorder(top, nil, nil, nil, resultScroll)
+}
+
+func (a *App) onDupScan() {
+	folder := strings.TrimSpace(a.dupFolderEntry.Text)
+	if folder == "" {
+		dialog.ShowInformation("提示", "请先选择一个文件夹", a.window)
+		return
+	}
+	if !a.setBusy(true) {
+		return
+	}
+
+	a.dupScanBtn.Disable()
+	a.progressBar.SetValue(0)
+	a.progressLabel.SetText("正在扫描查重...")
+	a.log("开始查重: %s", folder)
+
+	// 确定模式
+	mode := duplicate.ModeExact
+	if strings.HasPrefix(a.dupModeSelect.Selected, "智能") {
+		mode = duplicate.ModeSmart
+	}
+
+	go func() {
+		defer func() {
+			a.setBusy(false)
+			a.dupScanBtn.Enable()
+		}()
+
+		// 扫描
+		a.progressLabel.SetText("正在扫描文件...")
+		scanResult, err := scanner.ScanDir(folder, a.cfg.GetExtensionsMap())
+		if err != nil {
+			a.progressLabel.SetText("扫描失败")
+			a.log("查重扫描失败: %v", err)
+			dialog.ShowError(err, a.window)
+			return
+		}
+		a.log("扫描完成: 找到 %d 个音频文件", len(scanResult.Files))
+
+		// 查重
+		a.progressLabel.SetText("正在比对文件名...")
+		a.progressBar.SetValue(0.5)
+		result := duplicate.FindDuplicates(scanResult, mode)
+
+		a.mu.Lock()
+		a.dupResult = result
+		a.mu.Unlock()
+
+		// 显示结果（闭包捕获 folder 和 mode，用于重新扫描）
+		a.showDupResults(result, folder, mode)
+
+		a.progressBar.SetValue(1)
+		if result.TotalDups == 0 {
+			a.progressLabel.SetText("查重完成：未找到重复文件")
+			a.log("查重完成：%d 个文件，无重复", result.TotalFiles)
+		} else {
+			a.progressLabel.SetText(fmt.Sprintf("查重完成：找到 %d 组重复（%d 个冗余文件）",
+				len(result.Groups), result.TotalDups))
+			a.log("查重完成：%d 个文件，%d 组重复，%d 个冗余文件",
+				result.TotalFiles, len(result.Groups), result.TotalDups)
+		}
+	}()
+}
+
+func (a *App) showDupResults(result *duplicate.DuplicateResult, folder string, mode duplicate.Mode) {
+	a.dupResultBox.RemoveAll()
+
+	if result.TotalDups == 0 {
+		a.dupResultBox.Add(widget.NewLabelWithStyle(
+			fmt.Sprintf("扫描 %d 个文件，未找到重复！", result.TotalFiles),
+			fyne.TextAlignCenter, fyne.TextStyle{Bold: true}))
+		return
+	}
+
+	summary := fmt.Sprintf("扫描 %d 个文件，找到 %d 组重复（%d 个冗余文件）",
+		result.TotalFiles, len(result.Groups), result.TotalDups)
+	a.dupResultBox.Add(widget.NewLabel(summary))
+	a.dupResultBox.Add(widget.NewSeparator())
+
+	showGroups := len(result.Groups)
+	if showGroups > 100 {
+		showGroups = 100
+	}
+
+	for i := 0; i < showGroups; i++ {
+		group := result.Groups[i]
+		header := fmt.Sprintf("▶ 重复组 [%s]（%d 个文件）：", group.MatchKey, len(group.Files))
+		a.dupResultBox.Add(widget.NewLabelWithStyle(header, fyne.TextAlignLeading, fyne.TextStyle{Bold: true}))
+
+		for _, fe := range group.Files {
+			text := fmt.Sprintf("  %s  (%s)  %s",
+				fe.RelPath, scanner.FormatSize(fe.Size), fe.ModTime.Format("2006-01-02 15:04"))
+			absPath := fe.AbsPath
+			a.dupResultBox.Add(a.makeFileActionRow(absPath, text, func() {
+				// 删除/重命名后重新查重刷新列表
+				a.log("文件已变更，建议重新查重")
+			}))
+		}
+		a.dupResultBox.Add(widget.NewSeparator())
+	}
+
+	if len(result.Groups) > 100 {
+		a.dupResultBox.Add(widget.NewLabel(fmt.Sprintf("... 还有 %d 组未显示", len(result.Groups)-100)))
 	}
 }

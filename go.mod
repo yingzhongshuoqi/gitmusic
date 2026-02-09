@@ -2,7 +2,10 @@ module gitmusic
 
 go 1.23.6
 
-require fyne.io/fyne/v2 v2.7.2
+require (
+	fyne.io/fyne/v2 v2.7.2
+	github.com/dhowden/tag v0.0.0-20240417053706-3d75831295e8
+)
 
 require (
 	fyne.io/systray v1.12.0 // indirect
